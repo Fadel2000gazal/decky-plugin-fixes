@@ -1,0 +1,91 @@
+diff --git a/src/patches/StorePatch.ts b/src/patches/StorePatch.ts
+index 7e41e1e..8fb652f 100644
+--- a/src/patches/StorePatch.ts
++++ b/src/patches/StorePatch.ts
+@@ -48,6 +48,7 @@ const DETAILS_BUTTON_BINDING = 'hltbForDeckOpenDetails';
+ // so give the tab a moment before reading its URL.
+ const INITIAL_CONNECT_DELAY_MS = 1000;
+ const MAX_RETRY_DELAY_MS = 5000;
++const ROUTER_CHECK_MS = 2000;
+ const STORE_BOX_UPDATE_DELAY_MS = 150;
+ // The same app types the library shows stats for.
+ const STORE_GAME_TYPES = new Set(['game', 'demo']);
+@@ -74,13 +75,20 @@ interface StoreGame {
+ // Steam again. Failed lookups aren't stored and are retried on the next visit.
+ const storeGames = new Map<number, StoreGame | null>();
+ 
++function getBigPictureHistory(): RouterHistory | null {
++    const mainWindow = Router?.WindowStore?.GamepadUIMainWindowInstance as
++        | { m_history?: RouterHistory }
++        | undefined;
++    return typeof mainWindow?.m_history?.listen === 'function'
++        ? mainWindow.m_history
++        : null;
++}
++
+ function findRouterHistory(): RouterHistory | null {
+     try {
+-        const mainWindow = Router?.WindowStore?.GamepadUIMainWindowInstance as
+-            | { m_history?: RouterHistory }
+-            | undefined;
+-        if (typeof mainWindow?.m_history?.listen === 'function') {
+-            return mainWindow.m_history;
++        const bigPicture = getBigPictureHistory();
++        if (bigPicture) {
++            return bigPicture;
+         }
+ 
+         return (
+@@ -486,14 +494,8 @@ class StoreSession {
+ 
+ // Starts watching for the store. Returns the teardown for onDismount.
+ export function patchStore(): () => void {
+-    const history = findRouterHistory();
+-    if (!history) {
+-        console.warn(
+-            'HLTB - router history not found, store page stats are off'
+-        );
+-        return () => {};
+-    }
+-
++    let history: RouterHistory | null = null;
++    let unlisten: (() => void) | null = null;
+     let session: StoreSession | null = null;
+     let onStore = false;
+     let enabled = false;
+@@ -523,17 +525,32 @@ export function patchStore(): () => void {
+         }
+     };
+ 
+-    const unlisten = history.listen(handleLocation);
++    // Big Picture opened from Desktop Mode gets its own router long after the
++    // plugin started, so keep checking which one is in use.
++    const follow = (current: RouterHistory | null) => {
++        if (stopped || !current || current === history) {
++            return;
++        }
++        unlisten?.();
++        history = current;
++        unlisten = history.listen(handleLocation);
++        handleLocation(history.location);
++    };
++    const routerTimer = setInterval(
++        () => follow(getBigPictureHistory()),
++        ROUTER_CHECK_MS
++    );
+     const unsubscribe = subscribeCache(
+         showOnStoreKey,
+         () => void readSetting()
+     );
+-    handleLocation(history.location);
++    follow(findRouterHistory());
+     void readSetting();
+ 
+     return () => {
+         stopped = true;
+-        unlisten();
++        clearInterval(routerTimer);
++        unlisten?.();
+         unsubscribe();
+         update();
+     };

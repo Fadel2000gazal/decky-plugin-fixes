@@ -1,0 +1,474 @@
+diff --git a/src/components/GameTagBadge.tsx b/src/components/GameTagBadge.tsx
+index 690d219..da04a36 100644
+--- a/src/components/GameTagBadge.tsx
++++ b/src/components/GameTagBadge.tsx
+@@ -34,7 +34,7 @@ function buildContainerStyle(
+   bannerHeight: number | null,
+   overlapOffset: number
+ ): React.CSSProperties {
+-  const style: React.CSSProperties = { position: 'absolute', zIndex: 10 };
++  const style: React.CSSProperties = { position: 'absolute', zIndex: 1000 };
+ 
+   if (h === 'center') {
+     style.left = '50%';
+@@ -220,10 +220,11 @@ export const GameTagBadge: FC<GameTagBadgeProps> = ({ appid }) => {
+         const fullscreenMode =
+           className.includes(appDetailsHeaderClasses.FullscreenEnterStart) ||
+           className.includes(appDetailsHeaderClasses.FullscreenEnterActive) ||
+-          className.includes(appDetailsHeaderClasses.FullscreenEnterDone) ||
+-          className.includes(appDetailsHeaderClasses.FullscreenExitStart) ||
+-          className.includes(appDetailsHeaderClasses.FullscreenExitActive);
++          className.includes(appDetailsHeaderClasses.FullscreenEnterDone);
++        // Any exit state counts, so an interrupted exit can't leave the badge hidden.
+         const fullscreenAborted =
++          className.includes(appDetailsHeaderClasses.FullscreenExitStart) ||
++          className.includes(appDetailsHeaderClasses.FullscreenExitActive) ||
+           className.includes(appDetailsHeaderClasses.FullscreenExitDone);
+ 
+         setShow(!fullscreenMode || fullscreenAborted);
+diff --git a/src/components/LibraryTileBadge.tsx b/src/components/LibraryTileBadge.tsx
+index 263e688..bd10175 100644
+--- a/src/components/LibraryTileBadge.tsx
++++ b/src/components/LibraryTileBadge.tsx
+@@ -61,7 +61,7 @@ const styledDocuments = new Set<Document>();
+  * plugin's own JS context, so the stylesheet is injected into whichever
+  * document a badge actually renders in (once per document).
+  */
+-function ensureStylesheet(doc: Document | null | undefined) {
++export function ensureStylesheet(doc: Document | null | undefined) {
+   if (!doc || styledDocuments.has(doc)) return;
+   try {
+     if (!doc.getElementById(STYLE_ELEMENT_ID)) {
+@@ -87,13 +87,13 @@ export function removeLibraryBadgeStylesheets() {
+   styledDocuments.clear();
+ }
+ 
+-interface Derived {
++export interface Derived {
+   position: LibraryBadgePosition;
+   tag: LibraryBadgeTag | null;
+   background: string;
+ }
+ 
+-function derive(appid: string): Derived {
++export function derive(appid: string): Derived {
+   const { position, showBacklog, tags, hidden, tagsLoaded, colors } = getLibraryBadgeState();
+   // No tag = Backlog, for Steam games, non-Steam games and games not synced
+   // yet. Apps the plugin hides (Steam tools, demos, Discord, browsers, ...)
+diff --git a/src/index.tsx b/src/index.tsx
+index 75dd3e9..64ea345 100644
+--- a/src/index.tsx
++++ b/src/index.tsx
+@@ -12,6 +12,7 @@ import { FaTrophy } from 'react-icons/fa';
+ import { MainPanel } from './components/MainPanel';
+ import patchLibraryApp from './lib/patchLibraryApp';
+ import { patchLibraryCapsules } from './lib/patchLibraryCapsules';
++import { startTileScanner } from './lib/tileScanner';
+ import { initLibraryBadgeStore } from './lib/libraryBadgeStore';
+ import { startStartupSync } from './lib/startupSync';
+ import { startAchievementCacheWatcher, stopAchievementCacheWatcher } from './lib/achievementCacheWatcher';
+@@ -29,6 +30,7 @@ export default definePlugin(() => {
+   let libraryPatch: ReturnType<typeof patchLibraryApp> | null = null;
+   let unpatchLibraryCapsules: (() => void) | null = null;
+   let stopLibraryBadgeStore: (() => void) | null = null;
++  let stopTileScanner: (() => void) | null = null;
+   let disposed = false;
+ 
+   (async () => {
+@@ -68,10 +70,10 @@ export default definePlugin(() => {
+     // Tag badges on every game capsule (library grid, collections, Home)
+     try {
+       stopLibraryBadgeStore = initLibraryBadgeStore();
+-      unpatchLibraryCapsules = patchLibraryCapsules();
+-      if (!unpatchLibraryCapsules) {
+-        call<[string, string], unknown>('log_frontend', 'warn', 'Library capsule component not found - library tile badges disabled').catch(() => {});
+-      }
++      stopTileScanner = startTileScanner();
++      unpatchLibraryCapsules = patchLibraryCapsules(() => {
++        call<[string, string], unknown>('log_frontend', 'info', 'Library capsules not loaded yet - waiting for them').catch(() => {});
++      });
+     } catch (error) {
+       call<[string, string], unknown>('log_frontend', 'error', `Library capsule patch failed: ${error}`).catch(() => {});
+     }
+@@ -98,6 +100,7 @@ export default definePlugin(() => {
+       disposed = true;
+ 
+       try {
++        stopTileScanner?.();
+         unpatchLibraryCapsules?.();
+         stopLibraryBadgeStore?.();
+       } catch (error) {
+diff --git a/src/lib/frontendLog.ts b/src/lib/frontendLog.ts
+new file mode 100644
+index 0000000..f563666
+--- /dev/null
++++ b/src/lib/frontendLog.ts
+@@ -0,0 +1,10 @@
++import { call } from '@decky/api';
++
++const last = new Map<string, string>();
++
++/** Writes a line to the plugin's log file, only when it changed for this topic. */
++export function logOnce(topic: string, message: string) {
++  if (last.get(topic) === message) return;
++  last.set(topic, message);
++  call<[string, string], unknown>('log_frontend', 'info', message).catch(() => {});
++}
+diff --git a/src/lib/patchLibraryApp.tsx b/src/lib/patchLibraryApp.tsx
+index 70dd258..fd6dbc6 100644
+--- a/src/lib/patchLibraryApp.tsx
++++ b/src/lib/patchLibraryApp.tsx
+@@ -14,6 +14,7 @@ import {
+ import { routerHook } from '@decky/api';
+ import React, { ReactElement } from 'react';
+ import { GameTagBadge } from '../components/GameTagBadge';
++import { logOnce } from './frontendLog';
+ 
+ /**
+  * Extract appid from the current route/URL
+@@ -52,12 +53,20 @@ function patchLibraryApp() {
+         const routeProps = findInReactTree(tree, (x: any) => x?.renderFunc);
+ 
+         if (routeProps) {
++          // The page itself says which game it shows. The address does not work in
++          // Big Picture opened from Desktop Mode, where it belongs to the desktop UI.
++          let pageAppId: string | null = null;
+           const patchHandler = createReactTreePatcher(
+             [
+-              (tree: any) => findInReactTree(
+-                tree,
+-                (x: any) => x?.props?.children?.props?.overview
+-              )?.props?.children
++              (tree: any) => {
++                const page = findInReactTree(
++                  tree,
++                  (x: any) => x?.props?.children?.props?.overview
++                )?.props?.children;
++                const id = page?.props?.overview?.appid;
++                pageAppId = id === undefined || id === null ? null : String(id);
++                return page;
++              }
+             ],
+             (_: Array<Record<string, unknown>>, ret?: ReactElement) => {
+               // Find the inner container where we'll inject our badge
+@@ -68,19 +77,20 @@ function patchLibraryApp() {
+                   x?.props?.className?.includes(appDetailsClasses.InnerContainer)
+               );
+ 
+-              if (typeof container !== 'object') {
++              if (!container || typeof container !== 'object') {
++                logOnce('game page', 'Game page badge: place not found');
+                 return ret;
+               }
+ 
+-              // Get appid from URL since we're inside the render
+-              const appid = getAppIdFromUrl();
++              const appid = pageAppId || getAppIdFromUrl();
++              logOnce('game page', `Game page badge: game ${appid || 'unknown'}, from the page: ${!!pageAppId}`);
+ 
+               if (appid) {
+                 // Inject our badge component at position 0 (first child, will use absolute positioning)
+                 container.props.children.splice(
+                   0,
+                   0,
+-                  <GameTagBadge key="game-progress-tag" appid={appid} />
++                  <GameTagBadge key={`game-progress-tag-${appid}`} appid={appid} />
+                 );
+               }
+ 
+diff --git a/src/lib/patchLibraryCapsules.tsx b/src/lib/patchLibraryCapsules.tsx
+index 7bd1954..89e4eee 100644
+--- a/src/lib/patchLibraryCapsules.tsx
++++ b/src/lib/patchLibraryCapsules.tsx
+@@ -18,7 +18,7 @@
+  * Steam's virtualized lists - no polling, no DOM scans.
+  */
+ 
+-import { afterPatch, findInReactTree, findModuleDetailsByExport } from '@decky/ui';
++import { afterPatch, findInReactTree, findModuleDetailsByExport, getReactRoot } from '@decky/ui';
+ import React from 'react';
+ import { LibraryTileBadge, removeLibraryBadgeStylesheets } from '../components/LibraryTileBadge';
+ 
+@@ -31,28 +31,119 @@ function isCapsuleImageElement(el: any): boolean {
+   return !!proto && typeof proto.GetAssetImage === 'function' && typeof proto.render === 'function';
+ }
+ 
++// The capsule item itself is the (only) React.memo export of the module that
++// holds the portrait image class; it renders either image class.
++function pickCapsuleItem(module: any): any | null {
++  const memos = Object.values(module || {}).filter(
++    (e: any) => e && e.$$typeof === REACT_MEMO && typeof e.type === 'function'
++  );
++  return memos.length === 1 ? memos[0] : null;
++}
++
++let webpackRequire: any = null;
++const checkedModules = new Set<string>();
++let startModulesChecked = false;
++
++/**
++ * @decky/ui lists Steam's modules once, when Steam starts. Steam started in
++ * Desktop Mode loads the Big Picture library later, so look at the modules
++ * that were added since. Only the module with the capsule is ever run.
++ */
++function findLateCapsuleItem(): any | null {
++  if (!webpackRequire) {
++    (window as any).webpackChunksteamui?.push([[Symbol('dpt')], {}, (r: any) => { webpackRequire = r; }]);
++  }
++  for (const id of Object.keys(webpackRequire?.m || {})) {
++    if (checkedModules.has(id)) continue;
++    checkedModules.add(id);
++    if (!String(webpackRequire.m[id]).includes('OnVerticalCapsuleLoad')) continue;
++    const module = webpackRequire(id);
++    const hasImage = Object.values(module || {}).some((e: any) => typeof e === 'function' && !!e.prototype?.OnVerticalCapsuleLoad);
++    const item = hasImage ? pickCapsuleItem(module) : null;
++    if (item) return item;
++  }
++  return null;
++}
++
+ function findCapsuleItemComponent(): any | null {
+   try {
+-    const [module] = findModuleDetailsByExport(
+-      (e: any) => typeof e === 'function' && !!e?.prototype?.OnVerticalCapsuleLoad
+-    );
+-    if (!module) return null;
+-    // The capsule item itself is the (only) React.memo export of that
+-    // module; it renders either the portrait or the landscape image class.
+-    const memos = Object.values(module).filter(
+-      (e: any) => e && e.$$typeof === REACT_MEMO && typeof e.type === 'function'
+-    );
+-    return memos.length === 1 ? memos[0] : null;
++    if (!startModulesChecked) {
++      startModulesChecked = true; // this list never changes, so once is enough
++      const [module] = findModuleDetailsByExport(
++        (e: any) => typeof e === 'function' && !!e?.prototype?.OnVerticalCapsuleLoad
++      );
++      const item = pickCapsuleItem(module);
++      if (item) return item;
++    }
++    return findLateCapsuleItem();
+   } catch (e) {
+     return null;
+   }
+ }
+ 
+ /**
+- * Returns a cleanup function, or null if the capsule component couldn't be
+- * found (e.g. after a Steam UI update) - in which case nothing is patched.
++ * React keeps the old function for tiles that are already on screen, e.g. the
++ * Home shelves. Give those the patched one and draw them again. Same method as
++ * Decky's own router patch.
++ */
++function updateTilesOnScreen(capsuleItem: any) {
++  try {
++    const root = document.getElementById('root');
++    const start = root && getReactRoot(root as any);
++    if (!start) return;
++    const owners = new Set<any>();
++    const stack: any[] = [start.current || start];
++    while (stack.length) {
++      const node = stack.pop();
++      if (node.sibling) stack.push(node.sibling);
++      if (node.child) stack.push(node.child);
++      if (node.elementType !== capsuleItem) continue;
++      // React.memo with its own compare function keeps the tile one level down.
++      const tile = typeof node.type === 'function' ? node : node.child;
++      if (typeof tile?.type !== 'function') continue;
++      [tile, tile.alternate].forEach((n: any) => {
++        if (n) n.type = capsuleItem.type;
++      });
++      // Up to the nearest component that can be told to redraw. The remembered
++      // props must differ, or React skips the parts it thinks are unchanged.
++      let up = tile;
++      while (up && typeof up.stateNode?.forceUpdate !== 'function') {
++        [up, up.alternate].forEach((n: any) => {
++          if (n?.memoizedProps && typeof n.type !== 'string') n.memoizedProps = { ...n.memoizedProps, dptRedraw: 1 };
++        });
++        up = up.return;
++      }
++      if (up) owners.add(up.stateNode);
++    }
++    owners.forEach((owner) => owner.forceUpdate());
++  } catch (e) {
++    // The badges then appear the next time these tiles are drawn
++  }
++}
++
++const RETRY_MS = 2000;
++
++/**
++ * Patches the capsules now, or as soon as Steam loads them (Big Picture opened
++ * from Desktop Mode). `onMissing` runs once if they are not there yet.
+  */
+-export function patchLibraryCapsules(): (() => void) | null {
++export function patchLibraryCapsules(onMissing: () => void): () => void {
++  let unpatch = tryPatchLibraryCapsules();
++  let timer: ReturnType<typeof setInterval> | null = null;
++  if (!unpatch) {
++    onMissing();
++    timer = setInterval(() => {
++      unpatch = tryPatchLibraryCapsules();
++      if (unpatch && timer) clearInterval(timer);
++    }, RETRY_MS);
++  }
++  return () => {
++    if (timer) clearInterval(timer);
++    unpatch?.();
++  };
++}
++
++function tryPatchLibraryCapsules(): (() => void) | null {
+   const capsuleItem = findCapsuleItemComponent();
+   if (!capsuleItem) {
+     return null;
+@@ -83,6 +174,7 @@ export function patchLibraryCapsules(): (() => void) | null {
+     }
+     return ret;
+   });
++  updateTilesOnScreen(capsuleItem);
+ 
+   return () => {
+     try {
+diff --git a/src/lib/tileScanner.tsx b/src/lib/tileScanner.tsx
+new file mode 100644
+index 0000000..8b7a34c
+--- /dev/null
++++ b/src/lib/tileScanner.tsx
+@@ -0,0 +1,136 @@
++/**
++ * Second way to put the tag icons on game tiles.
++ *
++ * patchLibraryCapsules.tsx adds them through one of Steam's own components.
++ * When a Steam update changes that component, no tile gets an icon. This looks
++ * at the pictures on screen instead, in every Steam window (Home, all library
++ * tabs, collections, Big Picture and the desktop library), and adds the icon
++ * only to tiles that do not have one yet.
++ */
++
++import { Router } from '@decky/ui';
++import { Derived, LIBRARY_BADGE_CLASS, derive, ensureStylesheet } from '../components/LibraryTileBadge';
++import { getLibraryBadgeState, refreshTagsIfStale, subscribeLibraryBadges } from './libraryBadgeStore';
++import { logOnce } from './frontendLog';
++
++const SCAN_MS = 1000;
++const OWN = 'data-dpt-scan';
++const IMAGES = 'img[src*="/assets/"], img[src*="/customimages/"]';
++const APP_ID = /\/(?:assets|customimages)\/(\d+)/;
++const NOT_A_TILE = /hero|logo|icon|blur/i;
++const MIN_SIZE = 60;
++
++const LINE = (d: string) =>
++  `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/>${d}</svg>`;
++const ICONS: Record<string, string> = {
++  completed: LINE('<path d="M8 12l3 3 5-6"/>'),
++  in_progress: LINE('<path d="M12 6v6l4 2"/>'),
++  dropped: LINE('<path d="M15 9l-6 6M9 9l6 6"/>'),
++  backlog: LINE(''),
++  mastered:
++    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linejoin="round"><path fill="white" d="M7 3h10v7a5 5 0 0 1-10 0z"/><path d="M7 5H3c0 4 2 6 5 6M17 5h4c0 4-2 6-5 6M12 15v5M8 21h8"/></svg>',
++};
++
++function steamDocuments(): Document[] {
++  const docs = new Set<Document>();
++  const add = (win: any) => {
++    try {
++      if (win?.document?.body) docs.add(win.document);
++    } catch (e) {
++      // Window is closing
++    }
++  };
++  try {
++    const main = (Router as any)?.WindowStore?.GamepadUIMainWindowInstance;
++    add(main?.BrowserWindow ?? main?.m_BrowserWindow);
++  } catch (e) {
++    // Not in Big Picture
++  }
++  try {
++    const popups = (window as any).g_PopupManager?.m_mapPopups;
++    for (const popup of popups?.values?.() ?? []) add(popup?.m_popup ?? popup?.window);
++  } catch (e) {
++    // Steam changed its window list; the main window above is enough
++  }
++  return [...docs];
++}
++
++function tileOf(img: HTMLImageElement): { appid: string; box: HTMLElement; tile: Element } | null {
++  const box = img.parentElement;
++  if (!box || NOT_A_TILE.test(img.src.replace(/^.*\/(?:assets|customimages)\//, ''))) return null;
++  if (img.offsetWidth < MIN_SIZE || img.offsetHeight < MIN_SIZE) return null;
++  const holder = img.closest('[data-id]');
++  const id = holder?.getAttribute('data-id') || '';
++  const appid = /^\d+$/.test(id) && id !== '0' ? id : img.src.match(APP_ID)?.[1];
++  return appid ? { appid, box, tile: holder && holder.querySelectorAll('img').length < 6 ? holder : box } : null;
++}
++
++function draw(el: HTMLElement, appid: string, badge: Derived) {
++  const look = [appid, badge.tag, badge.position, badge.background].join('|');
++  if (el.getAttribute(OWN) === look) return;
++  el.setAttribute(OWN, look);
++  el.dataset.pos = badge.position;
++  el.dataset.tag = badge.tag!;
++  el.style.background = badge.background;
++  el.innerHTML = ICONS[badge.tag!] || ICONS.backlog;
++}
++
++function scan() {
++  const state = getLibraryBadgeState();
++  let tiles = 0;
++  let steamWay = 0;
++  let ownWay = 0;
++  const docs = steamDocuments();
++  for (const doc of docs) {
++    if (doc.visibilityState === 'hidden') continue;
++    const used = new Set<Element>();
++    doc.querySelectorAll<HTMLImageElement>(IMAGES).forEach((img) => {
++      const found = tileOf(img);
++      if (!found || used.has(found.tile)) return;
++      used.add(found.tile);
++      tiles++;
++      const badges = [...found.tile.querySelectorAll<HTMLElement>(`.${LIBRARY_BADGE_CLASS}`)];
++      const mine = badges.filter((b) => b.hasAttribute(OWN));
++      const badge = derive(found.appid);
++      if (badges.length > mine.length) steamWay++;
++      if (badges.length > mine.length || badge.position === 'none' || !badge.tag) {
++        mine.forEach((b) => b.remove());
++        return;
++      }
++      mine.slice(1).forEach((b) => b.remove());
++      let el = mine[0];
++      if (!el) {
++        ensureStylesheet(doc);
++        if (doc.defaultView?.getComputedStyle(found.box).position === 'static') found.box.style.position = 'relative';
++        el = doc.createElement('div');
++        el.className = LIBRARY_BADGE_CLASS;
++        found.box.appendChild(el);
++      }
++      draw(el, found.appid, badge);
++      ownWay++;
++    });
++  }
++  if (tiles) {
++    refreshTagsIfStale();
++    const kind = ownWay ? (steamWay ? 'both ways' : 'by looking at the pictures') : steamWay ? 'through Steam' : 'NONE SHOWN';
++    logOnce('tiles', `Library icons: ${kind}. Tags loaded: ${state.tagsLoaded}, corner: ${state.position}, backlog icons: ${state.showBacklog}`);
++  }
++}
++
++function safeScan() {
++  try {
++    scan();
++  } catch (e) {
++    logOnce('scan error', `Library icons error: ${e}`);
++  }
++}
++
++export function startTileScanner(): () => void {
++  const timer = setInterval(safeScan, SCAN_MS);
++  const unsubscribe = subscribeLibraryBadges(safeScan);
++  return () => {
++    clearInterval(timer);
++    unsubscribe();
++    steamDocuments().forEach((doc) => doc.querySelectorAll(`[${OWN}]`).forEach((el) => el.remove()));
++  };
++}

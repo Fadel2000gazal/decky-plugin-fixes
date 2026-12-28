@@ -1,0 +1,483 @@
+diff --git a/direct_updater/decky_store.py b/direct_updater/decky_store.py
+new file mode 100644
+index 0000000..0d66f9e
+--- /dev/null
++++ b/direct_updater/decky_store.py
+@@ -0,0 +1,95 @@
++"""Compare with the Decky Store when GitHub has nothing this updater can install.
++
++Read-only: installing Store versions stays with Decky itself.
++"""
++
++import json
++import re
++import time
++import urllib.request
++
++from .tls import github_ssl_context
++from .versions import Version
++
++URL = "https://plugins.deckbrew.xyz/plugins"
++TTL = 4 * 60 * 60
++MAX_SIZE = 8 * 1024 * 1024
++UNRESOLVED = {
++    "no_release",
++    "no_compatible_release",
++    "source_missing",
++    "source_suggested",
++    "source_not_found",
++}
++
++
++class SameHost(urllib.request.HTTPRedirectHandler):
++    def redirect_request(self, req, fp, code, msg, headers, newurl):
++        if not newurl.startswith("https://plugins.deckbrew.xyz/"):
++            raise ValueError("Unexpected Decky Store redirect")
++        return super().redirect_request(req, fp, code, msg, headers, newurl)
++
++
++def parse(text):
++    """Plugin name to newest version. The Store lists the newest version first."""
++    result = {}
++    for item in json.loads(text):
++        versions = item.get("versions") or []
++        if isinstance(item.get("name"), str) and versions:
++            result[item["name"]] = str(versions[0].get("name", ""))
++    return result
++
++
++def store_versions(state, refresh=False):
++    cached = state.get("cache", "_decky_store_v1")
++    if cached and time.time() - cached["time"] < (60 if refresh else TTL):
++        return cached["data"]
++    opener = urllib.request.build_opener(
++        urllib.request.HTTPSHandler(context=github_ssl_context()), SameHost()
++    )
++    request = urllib.request.Request(URL, headers={"User-Agent": "Decky-Direct-Updater/0.2"})
++    with opener.open(request, timeout=15) as response:
++        raw = response.read(MAX_SIZE + 1)
++    if len(raw) > MAX_SIZE:
++        raise ValueError("Decky Store response is too large")
++    data = parse(raw.decode("utf-8"))
++    state.put("cache", "_decky_store_v1", {"time": time.time(), "data": data})
++    return data
++
++
++def newer_tag_exists(plugin, releases):
++    """True if a release this updater could not use looks newer than the installed one."""
++    try:
++        installed = Version(plugin["version"])
++    except ValueError:
++        return True
++    for release in releases:
++        for number in re.findall(r"\d+\.\d+(?:\.\d+)?", release.get("tag_name", "")):
++            try:
++                if Version(number).core > installed.core:
++                    return True
++            except ValueError:
++                continue
++    return False
++
++
++def store_status(plugin, versions):
++    """New status for an unresolved plugin, or None to keep its GitHub status."""
++    if plugin["status"] not in UNRESOLVED or not plugin["valid_identity"]:
++        return None
++    if plugin.get("local_only"):
++        return {"status": "local"}
++    if plugin.get("newer_tag"):
++        return None
++    newest = versions.get(plugin["name"])
++    if not newest or not plugin["version"]:
++        return None
++    if newest == plugin["version"]:
++        return {"status": "current", "source_note": None, "suggestions": []}
++    try:
++        behind = Version(newest) > Version(plugin["version"])
++    except ValueError:
++        return None
++    if behind:
++        return {"status": "store_update", "latest": newest}
++    return {"status": "current", "source_note": None, "suggestions": []}
+diff --git a/direct_updater/github_releases.py b/direct_updater/github_releases.py
+index b200d89..1f09f6d 100644
+--- a/direct_updater/github_releases.py
++++ b/direct_updater/github_releases.py
+@@ -11,7 +11,7 @@ import urllib.parse
+ import urllib.request
+ 
+ from .installed_plugins import is_template, repository
+-from .versions import Version, release_version
++from .versions import Version, release_version, tag_name_prefix
+ from .tls import github_ssl_context
+ 
+ CACHE_SECONDS = 4 * 60 * 60
+@@ -314,6 +314,30 @@ def _identity(value):
+     return "".join(word for word in words if word not in {"plugin", "decky"})
+ 
+ 
++def tag_matches(plugin, tag):
++    """A name in the tag must be this plugin's, not another project in the same repository."""
++    prefix = _identity(tag_name_prefix(tag))
++    if not prefix:
++        return not tag_name_prefix(tag)
++    return prefix in {
++        _identity(plugin.get(key, "")) for key in ("name", "package_name", "id")
++    }
++
++
++def _same_file_twice(assets, version):
++    """Pick the versioned file when a release has both "name.zip" and "name-1.2.3.zip"."""
++    if len(assets) != 2:
++        return None
++    plain, versioned = sorted(assets, key=lambda asset: len(asset["name"]))
++    stem = plain["name"][:-4]
++    match = re.fullmatch(
++        re.escape(stem) + r"[-_]v?(\d+\.\d+(?:\.\d+)?)\.zip", versioned["name"], re.I
++    )
++    if match and not re.search(r"\d+\.\d+", stem) and Version(match[1]) == version:
++        return versioned
++    return None
++
++
+ def _matches_asset(plugin, filename, tag):
+     if not filename.lower().endswith(".zip"):
+         return False
+@@ -383,6 +407,8 @@ def compatible_releases(plugin, releases, allow_prerelease=False):
+             continue
+         if version.pre and not allow_prerelease:
+             continue
++        if not tag_matches(plugin, release.get("tag_name", "")):
++            continue
+         assets = []
+         for asset in release.get("assets", []):
+             name = asset.get("name", "")
+@@ -394,6 +420,9 @@ def compatible_releases(plugin, releases, allow_prerelease=False):
+             except ValueError:
+                 continue
+             assets.append(asset)
++        duplicate = _same_file_twice(assets, version)
++        if duplicate:
++            assets = [duplicate]
+         if len(assets) == 1:
+             compatible.append((version, release, assets[0]))
+         elif assets:
+diff --git a/direct_updater/github_web.py b/direct_updater/github_web.py
+index 6e42940..f64e422 100644
+--- a/direct_updater/github_web.py
++++ b/direct_updater/github_web.py
+@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
+ from ._html.parser import HTMLParser
+ 
+ from .tls import github_ssl_context
+-from .versions import release_version
++from .versions import release_version, tag_name_prefix
+ 
+ FILTER = "prerelease:false draft:false"
+ MAX_PAGE = 4 * 1024 * 1024
+@@ -206,7 +206,9 @@ class ReleasePage(HTMLParser):
+                 self.prereleases.add(self.section)
+         self.text.append(data.strip())
+ 
+-    def versions(self):
++    def versions(self, plugins=None):
++        from .github_releases import tag_matches
++
+         if not self.filtered:
+             text = " ".join(self.text).lower().replace("’", "'")
+             if "there aren't any releases here" in text:
+@@ -220,6 +222,8 @@ class ReleasePage(HTMLParser):
+         for tag in self.tags:
+             if tag in self.excluded:
+                 continue
++            if tag_name_prefix(tag) and not any(tag_matches(plugin, tag) for plugin in plugins or []):
++                continue
+             try:
+                 version = release_version(tag)
+                 if not version.pre:
+@@ -355,7 +359,7 @@ class PublicGitHub:
+             )
+             for plugin in plugins or []
+         )
+-        cache_key = "_parsed_releases_v5:" + repo.lower() + ":" + json.dumps(signature)
++        cache_key = "_parsed_releases_v6:" + repo.lower() + ":" + json.dumps(signature)
+         cached = self.state.get("cache", cache_key)
+         if cached and time.time() - cached["time"] < (60 if refresh else TTL):
+             return cached["data"]
+@@ -369,7 +373,7 @@ class PublicGitHub:
+         page = ReleasePage(repo)
+         page.feed(content)
+         result = []
+-        versions = page.versions()
++        versions = page.versions(plugins)
+         tags = versions[:3]
+         if len(versions) > 3 and release_version(versions[2]) == release_version(versions[3]):
+             raise _error("Too many releases to resolve equivalent versions safely")
+diff --git a/direct_updater/installed_plugins.py b/direct_updater/installed_plugins.py
+index 4ed3184..fc9028c 100644
+--- a/direct_updater/installed_plugins.py
++++ b/direct_updater/installed_plugins.py
+@@ -177,6 +177,8 @@ def installed_plugins(root):
+                 ).hexdigest(),
+                 "metadata_error": "; ".join(errors) or None,
+                 "valid_identity": manifest.get("name") == name,
++                # npm's own marker for a package that is not published anywhere.
++                "local_only": package.get("private") is True and not source,
+             }
+         )
+     return result
+diff --git a/direct_updater/plugin_updates.py b/direct_updater/plugin_updates.py
+index 89fb075..ed578e6 100644
+--- a/direct_updater/plugin_updates.py
++++ b/direct_updater/plugin_updates.py
+@@ -5,6 +5,7 @@ import threading
+ from concurrent.futures import ThreadPoolExecutor, as_completed
+ from pathlib import Path
+ 
++from .decky_store import UNRESOLVED, newer_tag_exists, store_status, store_versions
+ from .github_releases import GitHub, compatible_releases
+ from .installed_plugins import installed_plugins
+ from .package_validation import stage_download
+@@ -70,9 +71,29 @@ class Updater:
+             self._check_sources(
+                 [plugin for plugin in results if plugin["id"] not in checked], refresh, on_result
+             )
+-            self.discovery.suggest(results, on_result)
++            settled = self._check_store(results, refresh, on_result)
++            self.discovery.suggest(
++                [plugin for plugin in results if plugin["id"] not in settled], on_result
++            )
+             return results
+ 
++    def _check_store(self, plugins, refresh, on_result):
++        if not any(plugin["status"] in UNRESOLVED for plugin in plugins):
++            return set()
++        try:
++            versions = store_versions(self.state, refresh)
++        except (ValueError, OSError, AttributeError, TypeError):
++            versions = {}  # keep the GitHub result when the Store cannot be read
++        settled = set()
++        for plugin in plugins:
++            status = store_status(plugin, versions)
++            if status:
++                plugin.update(status)
++                settled.add(plugin["id"])
++                if on_result:
++                    on_result(dict(plugin))
++        return settled
++
+     def _check_sources(self, plugins, refresh, on_result):
+         groups = {}
+         for plugin in plugins:
+@@ -106,7 +127,10 @@ class Updater:
+             return {"status": "version_unavailable"}
+         choices, ambiguous = compatible_releases(plugin, releases)
+         if not choices:
+-            return {"status": "ambiguous" if ambiguous else "no_compatible_release"}
++            return {
++                "status": "ambiguous" if ambiguous else "no_compatible_release",
++                "newer_tag": newer_tag_exists(plugin, releases),
++            }
+         version, release, asset = choices[0]
+         return {
+             "status": "update" if version > installed else "current",
+diff --git a/direct_updater/versions.py b/direct_updater/versions.py
+index cd20aa0..aa2e8dd 100644
+--- a/direct_updater/versions.py
++++ b/direct_updater/versions.py
+@@ -9,8 +9,24 @@ _PATTERN = re.compile(
+ )
+ 
+ 
++_NAMED_TAG = re.compile(r"^(.*[A-Za-z][A-Za-z0-9]*)[-_@/](?=[vV]?\d+\.\d)")
++
++
++def tag_name_prefix(tag):
++    """Name in front of the version, as in "playcount-decky-v1.8". Empty for "v1.8"."""
++    match = _NAMED_TAG.match(str(tag))
++    if not match or match[1].lower() in {"release", "plugin"}:
++        return ""
++    return match[1]
++
++
+ def release_version(tag):
+-    return Version(re.sub(r"^release-", "", str(tag), flags=re.I))
++    text = str(tag)
++    prefix = tag_name_prefix(text)
++    if prefix:
++        text = text[len(prefix) + 1 :]
++    text = re.sub(r"^release-", "", text, flags=re.I)
++    return Version(re.sub(r"^v\.(?=\d)", "v", text, flags=re.I))
+ 
+ 
+ @total_ordering
+diff --git a/src/uiModel.ts b/src/uiModel.ts
+index bcef9f9..2420ae4 100644
+--- a/src/uiModel.ts
++++ b/src/uiModel.ts
+@@ -40,6 +40,8 @@ const statuses: Record<string, { label: string; icon: StatusIcon }> = {
+     icon: "unavailable",
+   },
+   ambiguous: { label: "Ambiguous release", icon: "warning" },
++  local: { label: "Installed from a file", icon: "check" },
++  store_update: { label: "Update in the Decky Store", icon: "download" },
+   version_unavailable: { label: "Version unavailable", icon: "warning" },
+ };
+ export function pluginStatus(plugin: InstalledPlugin) {
+diff --git a/tests/test_decky_store.py b/tests/test_decky_store.py
+new file mode 100644
+index 0000000..ec925d1
+--- /dev/null
++++ b/tests/test_decky_store.py
+@@ -0,0 +1,69 @@
++import json
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++from direct_updater import plugin_updates
++from direct_updater.decky_store import newer_tag_exists, parse
++from direct_updater.plugin_updates import Updater
++
++STORE = {"Wake": "1.2.0", "Old": "2.0.0", "Count": "1.7", "Ahead": "0.1.0"}
++
++
++class Store(unittest.TestCase):
++    def setUp(self):
++        self.dir = tempfile.TemporaryDirectory()
++        self.addCleanup(self.dir.cleanup)
++        self.root = Path(self.dir.name)
++
++    def add(self, name, version, **package):
++        folder = self.root / "plugins" / name
++        folder.mkdir(parents=True)
++        (folder / "plugin.json").write_text(json.dumps({"name": name}))
++        (folder / "package.json").write_text(
++            json.dumps({"name": name.lower(), "version": version, **package})
++        )
++
++    def check(self, releases=(), store=STORE):
++        app = Updater(self.root / "plugins", self.root / "settings", self.root / "run")
++        effect = store if isinstance(store, Exception) else None
++        with (
++            patch.object(app.github, "releases", return_value=list(releases)),
++            patch.object(app.github, "official_sources", return_value={}, create=True),
++            patch.object(app.discovery, "link"),
++            patch.object(app.discovery, "suggest"),
++            patch.object(plugin_updates, "store_versions", return_value=store, side_effect=effect),
++        ):
++            return {p["name"]: p["status"] for p in app.check()}
++
++    def test_store_versions_settle_unknown_sources(self):
++        self.add("Wake", "1.2.0")
++        self.add("Old", "1.0.0")
++        self.add("Ahead", "0.2.4")
++        self.add("Mine", "0.1.0", private=True)
++        self.add("Nowhere", "1.0.0")
++        result = self.check()
++        self.assertEqual(result["Wake"], "current")
++        self.assertEqual(result["Old"], "store_update")
++        self.assertEqual(result["Ahead"], "current")
++        self.assertEqual(result["Mine"], "local")
++        self.assertTrue(result["Nowhere"].startswith("source_"))
++
++    def test_store_failure_keeps_github_result(self):
++        self.add("Wake", "1.2.0")
++        self.assertTrue(self.check(store=OSError("offline"))["Wake"].startswith("source_"))
++
++    def test_unreadable_newer_release_is_not_hidden(self):
++        self.add("Count", "1.7", repository="https://github.com/me/count")
++        release = {"id": 1, "tag_name": "odd name 1.8", "assets": []}
++        self.assertEqual(self.check([release])["Count"], "no_compatible_release")
++        release["tag_name"] = "odd name 1.7"
++        self.assertEqual(self.check([release])["Count"], "current")
++
++    def test_parse_and_tags(self):
++        self.assertEqual(
++            parse('[{"name":"A","versions":[{"name":"2.0"},{"name":"1.0"}]},{"name":"B"}]'),
++            {"A": "2.0"},
++        )
++        self.assertFalse(newer_tag_exists({"version": "2.0.2"}, [{"tag_name": "v2.0.2"}]))
+diff --git a/tests/test_github_web.py b/tests/test_github_web.py
+index 1223225..8d44220 100644
+--- a/tests/test_github_web.py
++++ b/tests/test_github_web.py
+@@ -100,7 +100,7 @@ class Web(unittest.TestCase):
+             .replace("Plugin.zip", "Plugin-Updater.zip")
+             .replace(
+                 "</ul>",
+-                '<li><a href="/owner/plugin/releases/download/v2.0.0/Plugin-Updater-v2.0.0.zip">Plugin-Updater-v2.0.0.zip</a></li></ul>',
++                '<li><a href="/owner/plugin/releases/download/v2.0.0/Plugin-Updater-v2.0.0-full.zip">Plugin-Updater-v2.0.0-full.zip</a></li></ul>',
+             )
+         )
+ 
+diff --git a/tests/test_named_tags.py b/tests/test_named_tags.py
+new file mode 100644
+index 0000000..a4ea2e5
+--- /dev/null
++++ b/tests/test_named_tags.py
+@@ -0,0 +1,50 @@
++import unittest
++
++from direct_updater.github_releases import compatible_releases
++from direct_updater.versions import release_version
++
++
++def rel(tag, *names):
++    return {"id": tag, "tag_name": tag, "assets": [{"id": n, "name": n} for n in names]}
++
++
++COUNT = {"id": "PlayCount", "name": "PlayCount", "package_name": "playcount-decky"}
++TRACKER = {
++    "id": "deck-progress-tracker",
++    "name": "Deck Progress Tracker",
++    "package_name": "deck-progress-tracker",
++}
++
++
++class NamedTags(unittest.TestCase):
++    def pick(self, plugin, *releases):
++        found, ambiguous = compatible_releases(plugin, list(releases))
++        return [(v.text, a["name"]) for v, _, a in found], ambiguous
++
++    def test_plugin_name_in_tag(self):
++        self.assertEqual(
++            self.pick(COUNT, rel("playcount-decky-v1.8", "PlayCount.zip")),
++            ([("1.8.0", "PlayCount.zip")], False),
++        )
++
++    def test_other_project_in_same_repository_is_skipped(self):
++        self.assertEqual(self.pick(COUNT, rel("server-v9.0", "PlayCount.zip")), ([], False))
++
++    def test_plain_and_versioned_copy(self):
++        name = "deck-progress-tracker"
++        self.assertEqual(
++            self.pick(TRACKER, rel("1.5.2", f"{name}-1.5.2.zip", f"{name}.zip")),
++            ([("1.5.2", f"{name}-1.5.2.zip")], False),
++        )
++
++    def test_different_builds_stay_ambiguous(self):
++        name = "deck-progress-tracker"
++        self.assertEqual(
++            self.pick(TRACKER, rel("1.5.2", f"{name}-1.5.2-debug.zip", f"{name}.zip")), ([], True)
++        )
++
++    def test_dot_after_v(self):
++        self.assertEqual(release_version("v.1.1.0").text, "1.1.0")
++        for tag in ("nightly", "latest", "foo-bar"):
++            with self.assertRaises(ValueError):
++                release_version(tag)
+diff --git a/tests/test_release_selection.py b/tests/test_release_selection.py
+index 1a9b448..a699c8f 100644
+--- a/tests/test_release_selection.py
++++ b/tests/test_release_selection.py
+@@ -114,7 +114,7 @@ class ManualSelection(Workspace):
+             self.assertFalse(release_option(plugin, item)["installable"])
+         ambiguous = release("2.0.0")
+         ambiguous["assets"].append(
+-            {**ambiguous["assets"][0], "id": 21, "name": "Decky-Direct-Updater.zip"}
++            {**ambiguous["assets"][0], "id": 21, "name": "Decky-Direct-Updater-2.0.0-full.zip"}
+         )
+         self.assertIn("Multiple", release_option(plugin, ambiguous)["reason"])
+ 

@@ -1,0 +1,68 @@
+diff --git a/src/components/protonMedal/index.tsx b/src/components/protonMedal/index.tsx
+index f1819ef..4ca289d 100644
+--- a/src/components/protonMedal/index.tsx
++++ b/src/components/protonMedal/index.tsx
+@@ -154,17 +154,18 @@ export default function ProtonMedal({
+           }
+ 
+           const className = (entry.target as Element).className
++          // Hide only while entering or in fullscreen, so an interrupted exit
++          // animation can not leave the badge hidden.
++          const exiting =
++            className.includes(appDetailsHeaderClasses.FullscreenExitStart) ||
++            className.includes(appDetailsHeaderClasses.FullscreenExitActive) ||
++            className.includes(appDetailsHeaderClasses.FullscreenExitDone)
+           const fullscreenMode =
+             className.includes(appDetailsHeaderClasses.FullscreenEnterStart) ||
+             className.includes(appDetailsHeaderClasses.FullscreenEnterActive) ||
+-            className.includes(appDetailsHeaderClasses.FullscreenEnterDone) ||
+-            className.includes(appDetailsHeaderClasses.FullscreenExitStart) ||
+-            className.includes(appDetailsHeaderClasses.FullscreenExitActive)
+-          const fullscreenAborted = className.includes(
+-            appDetailsHeaderClasses.FullscreenExitDone
+-          )
++            className.includes(appDetailsHeaderClasses.FullscreenEnterDone)
+ 
+-          setShow(!fullscreenMode || fullscreenAborted)
++          setShow(!fullscreenMode || exiting)
+         }
+       })
+       mutationObserver.observe(topCapsule, {
+@@ -228,6 +229,7 @@ export default function ProtonMedal({
+         }
+       : {
+           position: 'absolute' as const,
++          zIndex: 1000,
+           ...getPositionStyle(settings.position, heroHeight)
+         }
+ 
+diff --git a/src/hooks/useAppId.ts b/src/hooks/useAppId.ts
+index 3d093f8..5f125b7 100644
+--- a/src/hooks/useAppId.ts
++++ b/src/hooks/useAppId.ts
+@@ -47,11 +47,15 @@ const useAppId = () => {
+       }
+       setAppId(undefined)
+     }
++    // Steam app ids fit in 31 bits; non-Steam shortcuts use larger ids.
++    // A real Steam id from the page address is enough, even when Steam has
++    // not loaded the game's details yet.
++    const numericId = Number(pathId)
+     const appDetails = appStore.GetAppOverviewByGameID(parseInt(pathId))
+     const isSteamGame = Boolean(
+       appTypes[appDetails?.app_type as keyof typeof appTypes]
+     )
+-    if (isSteamGame) {
++    if (isSteamGame || (numericId > 0 && numericId < 0x80000000)) {
+       setAppId(pathId)
+     } else {
+       getNonSteamAppId(appDetails?.display_name)
+@@ -59,7 +63,7 @@ const useAppId = () => {
+     return () => {
+       ignore = true
+     }
+-  }, [])
++  }, [pathId])
+   return appId
+ }
+ 
